@@ -1,161 +1,152 @@
 name: Build wheels, optionally deploy to PyPI
-permissions:
-  contents: read
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       confirm_ref:
-        description: "Confirm chosen branch name to deploy to PyPI (optional):"
+        description: "Leave blank to build only, enter test for TestPyPI, or enter the exact branch or tag for PyPI"
+        type: string
         default: ""
       override_version:
-        description: "Override version number (optional):"
+        description: "Override version number (optional)"
+        type: string
         default: ""
 
+permissions:
+  contents: read
 
 jobs:
-  # The deploy_test job is part of the test of whether we should deploy to PyPI.
-  # The job will succeed if either the confirmation reference is empty or if the
-  # confirmation is the selected branch or tag name.  It will fail if it is
-  # nonempty and does not match.  All later jobs depend on this job, so that
-  # they will be immediately cancelled if the confirmation is bad.  The
-  # dependency is currently necessary (2021-03) because GitHub Actions does not
-  # have a simpler method of cancelling an entire workflow---the normal use-case
-  # expects to try and run as much as possible despite one or two failures.
-  deploy_test:
-    name: Verify PyPI deployment confirmation
+  build:
     runs-on: ubuntu-latest
-    env:
-      GITHUB_REF: ${{ github.ref }}
-      CONFIRM_REF: ${{ github.event.inputs.confirm_ref }}
+    outputs:
+      destination: ${{ steps.select.outputs.destination }}
     steps:
-      - name: Compare confirmation to current reference
-        shell: bash
-        run: |
-          [[ -z $CONFIRM_REF || $GITHUB_REF =~ ^refs/(heads|tags)/$CONFIRM_REF$ ]]
-          if [[ -z $CONFIRM_REF ]]; then
-            echo "Build only.  Nothing will be uploaded to PyPI."
-          else
-            echo "Full build and deploy.  Wheels and source will be uploaded to PyPI."
-          fi
-
-
-  build_sdist:
-    name: Build sdist on Ubuntu
-    needs: deploy_test
-    runs-on: ubuntu-latest
-    env:
-      OVERRIDE_VERSION: ${{ github.event.inputs.override_version }}
-
-    steps:
-      - name: Clone the repo
-        uses: actions/checkout@v7
-
-      - name: Install Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # For the sdist we should be as conservative as possible with our
-          # Python version.  This should be the lowest supported version.  This
-          # means that no unsupported syntax can sneak through.
-          python-version: '3.12'
-
-      - name: Install pip build
-        run: |
-          python -m pip install build
-
-      - name: Build sdist tarball
-        shell: bash
-        run: |
-          if [[ ! -z "$OVERRIDE_VERSION" ]]; then echo "$OVERRIDE_VERSION" > VERSION; fi
-          # The build package is the reference PEP 517 package builder.  All
-          # dependencies are specified by our setup code.
-          python -m build --sdist .
-
-      - name: Save the generated sdist as artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-
-  build_wheels:
-    name: Build wheels
-    needs: deploy_test
-    runs-on: ubuntu-latest
-    env:
-      OVERRIDE_VERSION: ${{ github.event.inputs.override_version }}
-
-    steps:
-      - name: Clone the repo
-        uses: actions/checkout@v7
-
-      - name: Install Python
-        uses: actions/setup-python@v7
-        with:
-          # This is about the build environment, not the released wheel version.
-          python-version: '3.12'
-
-      - name: Install pip build
-        run: |
-          python -m pip install build
-
-      - name: Build wheels
-        shell: bash
-        run: |
-          # If the version override was specified, then write it the VERSION
-          # file with it.
-          if [[ ! -z "$OVERRIDE_VERSION" ]]; then echo "$OVERRIDE_VERSION" > VERSION; fi
-          # The build package is the reference PEP 517 package builder.  All
-          # dependencies are specified by our setup code.
-          python -m build --wheel --outdir wheelhouse .
-
-      - name: Save the generated wheels as artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: wheels
-          path: ./wheelhouse/*.whl
-          if-no-files-found: error
-
-
-  deploy:
-    name: "Deploy to PyPI if desired"
-    # The confirmation is tested explicitly in `deploy_test`, so we know it is
-    # either a missing confirmation (so we shouldn't run this job) or a valid
-    # confirmation.  We don't need to retest the value of the confirmation,
-    # beyond checking that one existed.
-    if: ${{ github.event.inputs.confirm_ref != '' }}
-    needs: [deploy_test, build_sdist, build_wheels]
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download build artifacts to local runner
-        uses: actions/download-artifact@v8
-
-      - name: Install Python
-        uses: actions/setup-python@v7
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
 
-      - name: Install wheels 
-        shell: bash
-        run: |
-          python -m pip install wheels/*.whl
-
-      - name: Verify this is not a dev version
+      - name: Select publishing destination
+        id: select
+        env:
+          CONFIRM_REF: ${{ inputs.confirm_ref }}
+          OVERRIDE_VERSION: ${{ inputs.override_version }}
         shell: python
         run: |
-          import qutip_qip
-          print(qutip_qip.__version__)
-          assert "dev" not in qutip_qip.__version__
-          assert "+" not in qutip_qip.__version__
+          import os
+          from pathlib import Path
 
-      - name: Upload sdist and wheels to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-          TWINE_NON_INTERACTIVE: 1
-          TWINE_REPOSITORY: pypi
+          ref = os.environ["GITHUB_REF_NAME"]
+          confirm = os.environ["CONFIRM_REF"]
+          if os.environ["GITHUB_EVENT_NAME"] == "release":
+              destination = "pypi"
+          elif not confirm:
+              destination = "none"
+          elif confirm == "test":
+              destination = "testpypi"
+          elif confirm == ref:
+              destination = "pypi"
+          else:
+              raise SystemExit("Confirmation does not match the selected branch or tag")
+
+          if override := os.environ["OVERRIDE_VERSION"]:
+              Path("VERSION").write_text(override + "\n")
+          print(f"Publishing destination: {destination}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"destination={destination}", file=output)
+
+      - name: Build the source distribution and wheel
         run: |
-          python -m pip install "twine"
-          python -m twine upload --verbose wheels/*.whl sdist/*.tar.gz
+          python -m pip install build packaging
+          python -m build --sdist --wheel
+          python -m pip install --no-deps dist/*.whl
+
+      - name: Verify the installed version and release files
+        env:
+          DESTINATION: ${{ steps.select.outputs.destination }}
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          from packaging.version import Version
+          import qutip_qip
+
+          version = Version(qutip_qip.__version__)
+          print(f"Built qutip-qip {version}")
+          if os.environ["DESTINATION"] != "none":
+              if version.is_devrelease or version.local:
+                  raise SystemExit("Cannot publish development or local versions")
+              if version != Version(Path("VERSION").read_text().strip()):
+                  raise SystemExit("Built version does not match VERSION")
+              if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+                  raise SystemExit("Release tag does not match the built version")
+
+          expected = {f"qutip_qip-{version}.tar.gz", f"qutip_qip-{version}-py3-none-any.whl"}
+          if {p.name for p in Path("dist").iterdir()} != expected:
+              raise SystemExit(f"Expected exactly {expected} in dist/")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.repository == 'qutip/qutip-qip' && needs.build.outputs.destination == 'pypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/qutip-qip/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  publish-test:
+    needs: build
+    if: github.repository == 'qutip/qutip-qip' && needs.build.outputs.destination == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/qutip-qip/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  github-release:
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: distributions
+          path: dist/
+      - uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        with:
+          inputs: dist/*.whl dist/*.tar.gz
+          release-signing-artifacts: false
+      - name: Attach signed distributions to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
